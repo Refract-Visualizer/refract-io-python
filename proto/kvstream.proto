@@ -27,7 +27,9 @@ message RegisterTable {
 
 message TableRow {
   uint32 table_id = 1;
-  bytes values = 2;   // concatenated raw bytes for all columns in registration order
+  bytes values = 2;   // one or more rows packed back to back; each row is the raw little-endian
+                      // bytes of every column in registration order. Length must be a
+                      // non-empty multiple of the row width.
 }
 
 message StreamMessage {

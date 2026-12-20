@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 _DEFAULT_HOST = "localhost"
 _DEFAULT_PORT = 50051
 
+# Upper bound on the bytes of rows packed into one TableRow by send_rows/send_packed.
+# Big enough that per-message overhead stops mattering, far under gRPC's 4 MiB limit.
+_MAX_PACKED_BYTES = 64 * 1024
+
 # Sentinel used to signal the background thread to stop.
 _STOP = object()
 
@@ -65,6 +69,8 @@ class RefractStream:
         self._lock = threading.Lock()
         # table_id -> list of (struct_fmt, byte_size) per column
         self._tables: dict[int, list[tuple[str, int]]] = {}
+        # table_id -> one struct packing a whole row (little-endian, no padding)
+        self._row_structs: dict[int, struct.Struct] = {}
         self._pending_registrations: list[kvstream_pb2.StreamMessage] = []
 
     # ------------------------------------------------------------------
@@ -118,8 +124,10 @@ class RefractStream:
             )
             fmt_parts.append((fmt, size))
 
+        row_struct = struct.Struct("<" + "".join(fmt[1:] for fmt, _ in fmt_parts))
         with self._lock:
             self._tables[id] = fmt_parts
+            self._row_structs[id] = row_struct
 
         msg = kvstream_pb2.StreamMessage(
             register_table=kvstream_pb2.RegisterTable(
@@ -169,29 +177,65 @@ class RefractStream:
         table_id: int,
         rows: Sequence[Sequence[int | float]],
     ) -> None:
-        """Send multiple rows for *table_id* in one call."""
+        """Send multiple rows for *table_id*, packed several to a message.
+
+        Rows are packed back to back into as few ``TableRow`` messages as fit
+        in 64 KiB each, which is far faster than one message per row.
+
+        Needs Refract 1.2.5 or newer. Older versions keep only the first row
+        of each message; use :meth:`send_row` in a loop for those.
+        """
         self._ensure_started()
+        row_struct = self._row_struct(table_id)
 
-        with self._lock:
-            fmt_parts = self._tables.get(table_id)
-        if fmt_parts is None:
-            raise ValueError(f"Table {table_id} not registered")
-
-        expected = len(fmt_parts)
+        expected = len(self._tables[table_id])
+        packed = bytearray()
         for row in rows:
             if len(row) != expected:
                 raise ValueError(f"Expected {expected} values per row, got {len(row)}")
-            packed = b"".join(
-                struct.pack(fmt, val)
-                for val, (fmt, _) in zip(row, fmt_parts, strict=True)
+            packed += row_struct.pack(*row)
+        self._queue_packed(table_id, bytes(packed), row_struct.size)
+
+    def send_packed(self, table_id: int, data: bytes | bytearray | memoryview) -> None:
+        """Send rows that are already packed, e.g. ``array.tobytes()``.
+
+        *data* holds whole rows back to back. Each row is every column's
+        little-endian bytes in registration order, with no padding, so a
+        NumPy structured array with a matching ``dtype`` (``align=False``)
+        can be sent as is. Large buffers are split on row boundaries.
+
+        Needs the same Refract version as :meth:`send_rows`.
+        """
+        self._ensure_started()
+        row_size = self._row_struct(table_id).size
+        data = bytes(data)
+        if len(data) % row_size != 0:
+            raise ValueError(
+                f"data is {len(data)} bytes, not a multiple of the "
+                f"{row_size}-byte row width of table {table_id}"
             )
-            msg = kvstream_pb2.StreamMessage(
-                table_row=kvstream_pb2.TableRow(
-                    table_id=table_id,
-                    values=packed,
+        self._queue_packed(table_id, data, row_size)
+
+    def _row_struct(self, table_id: int) -> struct.Struct:
+        with self._lock:
+            row_struct = self._row_structs.get(table_id)
+        if row_struct is None:
+            raise ValueError(f"Table {table_id} not registered")
+        return row_struct
+
+    def _queue_packed(self, table_id: int, data: bytes, row_size: int) -> None:
+        if row_size == 0:
+            raise ValueError(f"Table {table_id} has no columns")
+        chunk = max(1, _MAX_PACKED_BYTES // row_size) * row_size
+        for start in range(0, len(data), chunk):
+            self._queue.put(
+                kvstream_pb2.StreamMessage(
+                    table_row=kvstream_pb2.TableRow(
+                        table_id=table_id,
+                        values=data[start : start + chunk],
+                    )
                 )
             )
-            self._queue.put(msg)
 
     # ------------------------------------------------------------------
     # Lifecycle
